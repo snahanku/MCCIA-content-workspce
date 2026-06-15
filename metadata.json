@@ -1,0 +1,6 @@
+{
+  "name": "MCCIA Content Workspace",
+  "description": "An interactive environment to design, preview, and export responsive HTML emails, modern landing pages, slide presentations, and documents generated with Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -13,12 +13,13 @@ app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
 // Initialize the Google GenAI SDK as specified in gemini-api skill
-const getGenAI = (): GoogleGenAI => {
-  const apiKey = process.env.GEMINI_API_KEY;
+const getGenAI = (customKey?: string): GoogleGenAI => {
+  const apiKey = customKey || process.env.GEMINI_API_KEY;
   if (!apiKey) {
     console.warn("GEMINI_API_KEY is not set in the environment. Free tiers or UI instructions apply.");
   }
-  return new GoogleGenAI(apiKey ? { apiKey } : {
+  return new GoogleGenAI({
+    apiKey: apiKey || undefined,
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -119,13 +120,14 @@ async function generateWithRetryAndFallback(options: {
 // API Endpoint for content generation
 app.post("/api/generate", async (req, res) => {
   try {
-    const { type, prompt, modeDetail, slideCount, isPlainEnglish } = req.body || {};
+    const { type, prompt, modeDetail, slideCount, isPlainEnglish, isUpdate, existingContent } = req.body || {};
 
     if (!prompt || !type) {
       return res.status(400).json({ error: "Missing required parameters: 'type' and 'prompt'." });
     }
 
-    const ai = getGenAI();
+    const customKey = req.headers["x-gemini-key"] as string | undefined;
+    const ai = getGenAI(customKey);
 
     let systemInstruction = "";
     let contents = "";
@@ -138,7 +140,8 @@ Guidelines:
 - Ensure the email looks stunning, highly professional, modern, and trustworthy.
 - Use a contemporary aesthetic (excellent typography, soft background contrast, clear layout sections, and visually striking CTA elements).
 - Use inline styles where possible or a comprehensive <style> block that translates well for modern email clients.
-- Include a beautiful header, main body, clean content cards, an interactive-looking button (CTA), and a professional footer with social links and unsubscribe placeholder.
+- Include a beautiful header, main body, clean content cards, an interactive-looking button (CTA), and a professional footer with social links and unsubscribe placeholder (but do NOT include any GitHub icon, GitHub link, or references to GitHub or code hosting platforms).
+- Ensure that NO GitHub branding, GitHub logos, or developer-specific links are generated anywhere in the template, footer, or body.
 - Do NOT include any markdown code blocks like \`\`\`html or external talk. Only return the actual HTML code starting with <!DOCTYPE html> and ending with </html>. No conversational text around it.`;
       
       contents = `Generate an HTML email template for: ${prompt}. ${modeDetail ? `Category style: ${modeDetail}.` : ""}`;
@@ -155,7 +158,8 @@ Guidelines:
   3. Interactive/beautiful features or services grid with custom hover animations.
   4. Engaging dynamic sections like client testimonials, interactive showcases, pricing tier cards, FAQ accordion structure, or timeline elements.
   5. Subscription form / Contact section.
-  6. Footers with links and social icons.
+  6. Footers with links and social icons (but do NOT include any GitHub icon, GitHub link, or mentions of code repositories).
+- Avoid placing any GitHub icons, GitHub references, or code-hosting details in any headers, features lists, or footers.
 - Ensure all sections are deeply responsive, visually dazzling, and highly detailed.
 - Please write realistic copywriting. Never use "Lorem Ipsum" or generic list items. Write actual copy customized to the prompt.
 - Do NOT include any markdown code blocks like \`\`\`html or commentary. Provide only the pure, single-page standalone HTML document of outstanding visual craft.`;
@@ -237,6 +241,100 @@ Guidelines:
 - Do NOT surround the entire output in markdown blocks, but you can use markdown syntax freely. Avoid conversational fluff at the start/end.${multiPageGuideline}`;
 
         contents = `Draft a comprehensive document for: ${prompt}. ${modeDetail ? `Specify layout alignment for: ${modeDetail}.` : ""}${reqPageNum && reqPageNum >= 10 ? ` Since the request mentions a ${reqPageNum}-page document style, compose a highly detailed, meaningful, and unique 'Page 1' first.` : reqPageNum ? ` Since the request mentions a ${reqPageNum}-page document style, generate a comprehensive document containing exactly ${reqPageNum} pages separated by '---'.` : ""}`;
+      }
+    }
+
+    // OVERRIDE FOR REFINEMENT / UPDATE FLOW
+    if (isUpdate && existingContent) {
+      console.log(`[AI] Processing follow-up update/refinement of current draft for type: "${type}"...`);
+      if (type === "website") {
+        systemInstruction = `You are a premium web designer and expert frontend elements engineer. 
+Your task is to modify and refine an existing self-contained HTML website/landing page based on the user's follow-up request.
+Guidelines for updating/iterating:
+1. Preserve the general layout structure, sections, corporate style, script CDNs, Tailwind CSS configurations, and responsive behaviors of the existing website unless the user explicitly wants them replaced.
+2. Carefully apply the user's requested update or modification. Inject, rewrite, styling tweaks, section additions, or copy updates exactly as instructed.
+3. Absolutely do NOT generate or retain any GitHub icons, GitHub logo references, or developer code repository links anywhere in the website, especially in headers, footers, or social links panels. Remove them if present.
+4. Keep all of your output highly polished, cohesive, and professional, ensuring no layout or script breaks.
+5. Do NOT abbreviate the HTML content or output comments like "rest of code same as original". You MUST output the entire fully updated HTML page from <!DOCTYPE html> to </html>.
+6. Do NOT enclose the updated code inside Markdown code blocks. Only return the actual HTML code.`;
+
+        contents = `Here is the existing HTML website content:
+---
+${existingContent}
+---
+User's follow-up request to update/modify this website:
+"${prompt}"
+
+Please output the fully updated and self-contained HTML website now.`;
+      } 
+      else if (type === "html-template") {
+        systemInstruction = `You are a world-class HTML email designer.
+Your task is to modify and refine an existing self-contained HTML email template based on the user's follow-up request.
+Guidelines for updating/iterating:
+1. Preserve the existing email layouts, colors, and structures unless explicitly requested to change.
+2. Apply the user's requested update, email text adjustments, or styling tweaks elegantly.
+3. Absolutely do NOT generate or retain any GitHub icons, GitHub logos, or developer code-repository references or footer links. Remove any existing GitHub elements from the design or social links list immediately.
+4. Ensure the email remains strictly responsive and highly professional.
+5. Output the complete, fully updated HTML document. Do NOT abbreviate code or omit any parts.
+6. Do NOT include markdown code blocks or talk.`;
+
+        contents = `Here is the existing HTML template content:
+---
+${existingContent}
+---
+User's follow-up request to update/modify this email:
+"${prompt}"
+
+Please output the fully updated HTML template now.`;
+      } 
+      else if (type === "slide") {
+        systemInstruction = `You are an expert slide designer and VC-level presenter.
+Your task is to modify, refine, or expand an existing presentation slide deck in JSON format based on the user's follow-up instructions.
+Output format must be a valid JSON array matching the typescript schema:
+[
+  {
+    "title": string,
+    "subtitle": string (optional),
+    "layout": "title" | "bullets" | "split" | "stats" | "quote",
+    "scheme": "brand" | "light" | "dark",
+    "bullets": string[] (optional),
+    "stats": { "value": string, "label": string }[] (optional),
+    "splitText": { "left": string, "right": string } (optional),
+    "quote": { "text": string, "author": string } (optional)
+  }
+]
+Guidelines:
+1. Incorporate the user's specific request (e.g. edit text on slide 3, add slide, change layout style of a slide, rewrite content).
+2. Maintain high-integrity valid JSON array format.
+3. Do NOT enclose in markdown codeblocks. Output only the pure JSON array.`;
+
+        contents = `Here is the existing JSON slide deck array:
+---
+${existingContent}
+---
+User's follow-up request to update/modify this slide deck:
+"${prompt}"
+
+Please output the fully updated JSON presentation array now.`;
+        responseMimeType = "application/json";
+      } 
+      else if (type === "document") {
+        systemInstruction = `You are an expert technical writer and document strategist.
+Your task is to modify and refine an existing document based on the user's follow-up request.
+Guidelines:
+1. Preserve the general tone, style, and structure of the document unless changed.
+2. Apply the user's request (e.g. rewrite section, add new content, format lists/tables) cleanly.
+3. Output the complete, fully updated markdown document. Do NOT truncate or abbreviate text.
+4. Do NOT enclose the entire output in markdown backticks.`;
+
+        contents = `Here is the existing document content:
+---
+${existingContent}
+---
+User's follow-up request to update/modify this document:
+"${prompt}"
+
+Please output the fully updated document now.`;
       }
     }
 

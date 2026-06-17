@@ -1,4 +1,5 @@
 import React from "react";
+import pptxgen from "pptxgenjs";
 import { 
   Sparkles, 
   Pencil,
@@ -35,14 +36,16 @@ import {
   DownloadCloud,
   Sun,
   Moon,
-  Building2
+  Building2,
+  Key
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { 
   ContentType, 
   WorkspaceProject, 
   CONTENT_TYPE_METADATA, 
-  STYLE_VIBES 
+  STYLE_VIBES,
+  SlideData
 } from "./types";
 import MarkdownPreview from "./components/MarkdownPreview";
 import SlidesPreview from "./components/SlidesPreview";
@@ -340,6 +343,24 @@ export default function App() {
   const [alertMessage, setAlertMessage] = React.useState<{ type: "error" | "success" | "info"; msg: string } | null>(null);
   const [isCopied, setIsCopied] = React.useState(false);
 
+  // Automatic Gmail compose redirection option
+  const [autoGoToGmail, setAutoGoToGmail] = React.useState<boolean>(() => {
+    try {
+      return localStorage.getItem("workspace_auto_gmail") === "true";
+    } catch {
+      return false;
+    }
+  });
+
+  // User-provided Gemini API Key state
+  const [userGeminiKey, setUserGeminiKey] = React.useState<string>(() => {
+    try {
+      return localStorage.getItem("workspace_user_gemini_key") || "";
+    } catch {
+      return "";
+    }
+  });
+
   // Theme Dark Mode State & Sync
   const [darkMode, setDarkMode] = React.useState<boolean>(() => {
     try {
@@ -451,16 +472,23 @@ export default function App() {
   };
 
   // Trigger content generation
-  const handleGenerate = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleGenerate = async (e: React.FormEvent, isUpdateAction: boolean = false) => {
+    if (e) e.preventDefault();
     if (!prompt.trim()) return;
 
     setIsGenerating(true);
-    setGeneratedContent("");
+    if (!isUpdateAction) {
+      setGeneratedContent("");
+    }
     setAlertMessage(null);
-    setGenerationProgress("Connecting to server-side Gemini gateway...");
+    setGenerationProgress(isUpdateAction ? "Re-authoring and applying refinements to layout..." : "Connecting to server-side Gemini gateway...");
 
-    const progressMessages = [
+    const progressMessages = isUpdateAction ? [
+      "Analyzing active layout code...",
+      "Injecting visual refinements...",
+      "Recalculating responsive constraints...",
+      "Assembling modified asset..."
+    ] : [
       "Analyzing layout templates catalog...",
       "Generating strategic copy...",
       "Composing final source assets...",
@@ -490,15 +518,24 @@ export default function App() {
             setGenerationProgress(`Server is warming up... retrying (attempt ${attempts}/${maxAttempts})...`);
           }
 
+          const headers: Record<string, string> = {
+            "Content-Type": "application/json"
+          };
+          if (userGeminiKey) {
+            headers["x-gemini-key"] = userGeminiKey;
+          }
+
           response = await fetch("/api/generate", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers,
             body: JSON.stringify({
               type: selectedType,
               prompt: prompt.trim(),
               modeDetail: activeVibe,
               slideCount: slideCount,
-              isPlainEnglish: isPlainEnglish
+              isPlainEnglish: isPlainEnglish,
+              isUpdate: isUpdateAction,
+              existingContent: isUpdateAction ? generatedContent : undefined
             })
           });
 
@@ -546,19 +583,42 @@ export default function App() {
       
       // Auto assign standard name based on prompt
       const words = prompt.trim().split(" ");
-      const newTitle = words.slice(0, 3).join(" ") + (words.length > 3 ? "..." : "");
-      setActiveProjectName(newTitle);
+      const newTitle = isUpdateAction ? activeProjectName : (words.slice(0, 3).join(" ") + (words.length > 3 ? "..." : ""));
+      if (!isUpdateAction) {
+        setActiveProjectName(newTitle);
+      }
 
       // Auto save to local history immediately for super high usability!
-      saveNewProject(newTitle, selectedType, prompt.trim(), activeVibe, data.content);
+      if (isUpdateAction && currentProjectId) {
+        const updated = projects.map(p => {
+          if (p.id === currentProjectId) {
+            return { ...p, content: data.content, prompt: prompt.trim() };
+          }
+          return p;
+        });
+        setProjects(updated);
+        localStorage.setItem("workspace_projects_db", JSON.stringify(updated));
+      } else {
+        saveNewProject(newTitle, selectedType, prompt.trim(), activeVibe, data.content);
+      }
 
-      setAlertMessage({ type: "success", msg: "Creative content generated successfully!" });
+      setAlertMessage({ 
+        type: "success", 
+        msg: isUpdateAction ? "Existing webpage / document updated and saved successfully!" : "Creative content generated successfully!" 
+      });
 
       // Auto download in Notepad (.txt) format immediately after processing
-      if (selectedType === "document") {
+      if (selectedType === "document" && !isUpdateAction) {
         setTimeout(() => {
           handleDownloadFile("notepad", data.content, newTitle);
         }, 300);
+      }
+
+      // Auto redirect to Gmail Compose with premium rich-text copying if enabled
+      if (selectedType === "html-template" && autoGoToGmail) {
+        setTimeout(() => {
+          handleOpenInGmail(data.content);
+        }, 1200);
       }
 
     } catch (err: any) {
@@ -641,6 +701,64 @@ export default function App() {
     navigator.clipboard.writeText(generatedContent);
     setIsCopied(true);
     setTimeout(() => setIsCopied(false), 2000);
+  };
+
+  // Copy rich text or source then launch Gmail compose window in a new tab
+  const handleOpenInGmail = async (overrideContent?: string) => {
+    const contentToCopy = overrideContent || generatedContent;
+    if (!contentToCopy) return;
+
+    try {
+      // Create HTML and PlainText format Blobs
+      const htmlBlob = new Blob([contentToCopy], { type: "text/html" });
+      const plainText = contentToCopy.replace(/<[^>]*>/g, "");
+      const textBlob = new Blob([plainText], { type: "text/plain" });
+
+      if (window.ClipboardItem) {
+        const clipboardObj = new window.ClipboardItem({
+          "text/html": htmlBlob,
+          "text/plain": textBlob
+        });
+        await navigator.clipboard.write([clipboardObj]);
+        setAlertMessage({ 
+          type: "success", 
+          msg: "Copied with premium HTML Rich Formatting! Opening Gmail..." 
+        });
+      } else {
+        await navigator.clipboard.writeText(contentToCopy);
+        setAlertMessage({ 
+          type: "success", 
+          msg: "Copied source to Clipboard! Opening Gmail..." 
+        });
+      }
+    } catch (err) {
+      console.warn("Failed rich clipboard copy, falling back to plaintext clipboard write", err);
+      try {
+        await navigator.clipboard.writeText(contentToCopy);
+        setAlertMessage({ 
+          type: "success", 
+          msg: "Copied template to Clipboard! Opening Gmail..." 
+        });
+      } catch (clipboardErr) {
+        console.error("Clipboard blocked", clipboardErr);
+      }
+    }
+
+    // Launch Gmail in a separate tab
+    setTimeout(() => {
+      try {
+        const url = `https://mail.google.com/mail/?view=cm&fs=1&su=${encodeURIComponent(activeProjectName)}`;
+        const w = window.open(url, "_blank");
+        if (!w) {
+          setAlertMessage({ 
+            type: "info", 
+            msg: "Gmail popup blocked. Click 'GMAIL COMPOSE' above to open manually!" 
+          });
+        }
+      } catch (openErr) {
+        console.warn("Unable to open window in frame sandbox");
+      }
+    }, 700);
   };
 
   // Real, working file downloading export system
@@ -773,131 +891,389 @@ export default function App() {
       return;
     } 
     else if (selectedType === "slide") {
-      // Export slide deck as a gorgeous offline interactive viewer page!
-      blobType = "text/html";
-      filename += "_presentation.html";
-      
-      finalPayload = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Presentation: ${activeProjectName}</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <!-- AlpineJS for interactive slides -->
-  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
-</head>
-<body class="bg-slate-900 text-slate-100 font-sans min-h-screen flex flex-col items-center justify-center p-4">
+      let slides: SlideData[] = [];
+      try {
+        let cleaned = contentToUse.trim();
+        if (cleaned.startsWith("```json")) {
+          cleaned = cleaned.substring(7, cleaned.length - 3).trim();
+        } else if (cleaned.startsWith("```")) {
+          cleaned = cleaned.substring(3, cleaned.length - 3).trim();
+        }
+        const parsed = JSON.parse(cleaned);
+        if (Array.isArray(parsed)) {
+          slides = parsed;
+        }
+      } catch (err) {
+        // Fallback fuzzy parsing
+        const items = contentToUse.split(/(?=### |## |Slide \d+:?)/gi);
+        for (const segment of items) {
+          const lines = segment.split("\n").map(l => l.trim()).filter(l => l !== "");
+          if (lines.length === 0) continue;
+          const rawTitle = lines[0].replace(/^(###|##|Slide \d+:?)\s*/i, "");
+          const bullets: string[] = [];
+          let subtitle = "";
+          for (let i = 1; i < lines.length; i++) {
+            const line = lines[i];
+            if (line.startsWith("-") || line.startsWith("*")) {
+              bullets.push(line.replace(/^[-*]\s*/, ""));
+            } else if (!subtitle && line.length < 100) {
+              subtitle = line;
+            }
+          }
+          slides.push({
+            title: rawTitle || "Slide Highlight",
+            subtitle: subtitle || undefined,
+            layout: bullets.length > 0 ? "bullets" : "title",
+            scheme: slides.length === 0 ? "brand" : "light",
+            bullets: bullets.length > 0 ? bullets : undefined
+          });
+        }
+      }
 
-  <div x-data="{ 
-    slides: ${generatedContent || "[]"}, 
-    active: 0,
-    next() { this.active = (this.active + 1) % this.slides.length },
-    prev() { this.active = (this.active - 1 + this.slides.length) % this.slides.length }
-  }" class="w-full max-w-4xl bg-slate-950 border border-slate-800 rounded-2xl shadow-2xl p-6 md:p-8 flex flex-col justify-between aspect-[16/9] overflow-hidden">
-    
-    <!-- Slidedeck metadata -->
-    <div class="flex justify-between items-center text-xs font-mono text-slate-400">
-      <span class="font-bold tracking-widest text-sky-500">OFFLINE SLIDES WORKSPACE</span>
-      <span x-text="'Slide ' + (active + 1) + ' of ' + slides.length"></span>
-    </div>
+      if (slides.length === 0) {
+        setAlertMessage({ type: "error", msg: "No slide content detected to export." });
+        return;
+      }
 
-    <!-- Active slide workspace -->
-    <div class="flex-1 mt-6 flex flex-col justify-center">
-      
-      <!-- Bullet Layout template -->
-      <template x-if="slides[active].layout === 'bullets'">
-        <div>
-          <h2 class="text-3xl font-extrabold tracking-tight text-white border-b border-slate-800 pb-2 mb-4" x-text="slides[active].title"></h2>
-          <ul class="space-y-3">
-            <template x-for="(bullet, bIdx) in slides[active].bullets" :key="bIdx">
-              <li class="flex items-start gap-3">
-                <span class="w-6 h-6 rounded-full bg-sky-500/10 text-sky-400 flex items-center justify-center text-xs font-bold" x-text="bIdx + 1"></span>
-                <span class="text-slate-200 text-base" x-text="bullet"></span>
-              </li>
-            </template>
-          </ul>
-        </div>
-      </template>
+      // Generate actual PPTX presentation using pptxgenjs
+      const pptx = new pptxgen();
+      pptx.layout = "LAYOUT_16x9";
 
-      <!-- Minimal title layout -->
-      <template x-if="slides[active].layout === 'title'">
-        <div class="text-center">
-          <p class="text-sky-400 font-mono tracking-widest text-sm uppercase mb-2" x-text="slides[active].subtitle || 'Strategy Proposal'"></p>
-          <h1 class="text-4xl md:text-5xl font-black text-white" x-text="slides[active].title"></h1>
-          <div class="h-1 bg-sky-500 w-16 mx-auto mt-6 rounded"></div>
-        </div>
-      </template>
+      // Loop over slides and design professional layouts
+      slides.forEach((slide) => {
+        const pptxSlide = pptx.addSlide();
+        const scheme = slide.scheme || "light";
+        let bgColor = "FFFFFF";
+        let titleColor = "1E293B";
+        let subtitleColor = "0284C7";
+        let textColor = "334155";
+        let cardBgColor = "F8FAFC";
+        
+        if (scheme === "brand") {
+          bgColor = "111827";
+          titleColor = "FFFFFF";
+          subtitleColor = "38BDF8";
+          textColor = "E2E8F0";
+          cardBgColor = "1F2937";
+        } else if (scheme === "dark") {
+          bgColor = "0F172A";
+          titleColor = "F8FAFC";
+          subtitleColor = "94A3B8";
+          textColor = "CBD5E1";
+          cardBgColor = "1E293B";
+        }
 
-      <!-- Stat layout -->
-      <template x-if="slides[active].layout === 'stats'">
-        <div>
-          <h2 class="text-3xl font-extrabold tracking-tight text-center text-white mb-6" x-text="slides[active].title"></h2>
-          <div class="grid grid-cols-2 lg:grid-cols-3 gap-4">
-            <template x-for="st in slides[active].stats">
-              <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl text-center">
-                <div class="text-3xl md:text-4xl font-extrabold text-sky-400 mb-1" x-text="st.value"></div>
-                <div class="text-xs text-slate-400 font-mono" x-text="st.label"></div>
-              </div>
-            </template>
-          </div>
-        </div>
-      </template>
+        // Apply background fill
+        pptxSlide.background = { fill: bgColor };
 
-      <!-- Quote layout -->
-      <template x-if="slides[active].layout === 'quote'">
-        <div class="text-center px-10 relative">
-          <p class="text-2xl font-serif italic text-slate-350" x-text="'“' + slides[active].quote.text + '”'"></p>
-          <p class="text-sky-400 uppercase tracking-wider text-xs font-mono font-bold mt-4" x-text="'— ' + slides[active].quote.author"></p>
-        </div>
-      </template>
+        // Design layouts
+        if (slide.layout === "title") {
+          if (slide.subtitle) {
+            pptxSlide.addText(slide.subtitle.toUpperCase(), {
+              x: 1.0,
+              y: 2.2,
+              w: 8.3,
+              h: 0.5,
+              align: "center",
+              fontSize: 14,
+              bold: true,
+              color: subtitleColor,
+              fontFace: "Arial"
+            });
+          }
+          pptxSlide.addText(slide.title, {
+            x: 1.0,
+            y: 2.8,
+            w: 8.3,
+            h: 1.5,
+            align: "center",
+            fontSize: 32,
+            bold: true,
+            color: titleColor,
+            fontFace: "Arial"
+          });
+          
+          pptxSlide.addShape(pptx.ShapeType.rect, {
+            x: 4.65,
+            y: 4.5,
+            w: 1.0,
+            h: 0.05,
+            fill: { color: subtitleColor }
+          });
+          
+          pptxSlide.addText(`Created in ${companyName} Pitch Studio`, {
+            x: 1.0,
+            y: 5.0,
+            w: 8.3,
+            h: 0.4,
+            align: "center",
+            fontSize: 10,
+            color: subtitleColor,
+            fontFace: "Arial"
+          });
+        } 
+        else if (slide.layout === "bullets") {
+          pptxSlide.addText(slide.title, {
+            x: 1.0,
+            y: 0.8,
+            w: 8.3,
+            h: 0.8,
+            fontSize: 24,
+            bold: true,
+            color: titleColor,
+            fontFace: "Arial"
+          });
 
-      <!-- Split layout -->
-      <template x-if="slides[active].layout === 'split'">
-        <div>
-          <h2 class="text-2xl font-bold text-white mb-4" x-text="slides[active].title"></h2>
-          <div class="grid grid-cols-2 gap-6">
-            <div class="bg-slate-900/40 p-4 rounded-lg border border-slate-800">
-              <span class="text-xs text-sky-400 font-bold uppercase tracking-wider block mb-2">Technical Specs</span>
-              <p class="text-sm text-slate-300" x-text="slides[active].splitText.left"></p>
-            </div>
-            <div class="bg-slate-900/40 p-4 rounded-lg border border-slate-800">
-              <span class="text-xs text-emerald-400 font-bold uppercase tracking-wider block mb-2">Commercial Focus</span>
-              <p class="text-sm text-slate-300" x-text="slides[active].splitText.right"></p>
-            </div>
-          </div>
-        </div>
-      </template>
+          if (slide.subtitle) {
+            pptxSlide.addText(slide.subtitle, {
+              x: 1.0,
+              y: 1.5,
+              w: 8.3,
+              h: 0.4,
+              fontSize: 13,
+              color: subtitleColor,
+              fontFace: "Arial"
+            });
+          }
 
-    </div>
+          if (slide.bullets && slide.bullets.length > 0) {
+            slide.bullets.forEach((bullet, index) => {
+              const yPos = 2.1 + (index * 0.75);
+              if (yPos < 6.8) {
+                // Item Number box
+                pptxSlide.addShape(pptx.ShapeType.rect, {
+                  x: 1.0,
+                  y: yPos,
+                  w: 0.35,
+                  h: 0.35,
+                  fill: { color: scheme === "light" ? "F1F5F9" : "1F2937" },
+                  line: { color: subtitleColor, width: 1 }
+                });
+                
+                pptxSlide.addText(String(index + 1), {
+                  x: 1.0,
+                  y: yPos,
+                  w: 0.35,
+                  h: 0.35,
+                  align: "center",
+                  valign: "middle",
+                  fontSize: 11,
+                  bold: true,
+                  color: subtitleColor
+                });
 
-    <!-- Navigation Footer -->
-    <div class="flex items-center justify-between border-t border-slate-800/80 pt-4 mt-4">
-      <p class="text-[10px] text-slate-500 font-mono">Presenting compiled deck for: ${activeProjectName}</p>
-      <div class="flex items-center gap-4">
-        <button @click="prev" class="px-3 py-1 bg-slate-900 border border-slate-800 hover:bg-slate-800 rounded font-bold font-mono text-xs text-slate-300 cursor-pointer">&larr; Prev</button>
-        <span class="text-xs font-bold font-mono text-slate-300" x-text="(active + 1) + ' / ' + slides.length"></span>
-        <button @click="next" class="px-3 py-1 bg-slate-900 border border-slate-800 hover:bg-slate-800 rounded font-bold font-mono text-xs text-slate-300 cursor-pointer">Next &rarr;</button>
-      </div>
-    </div>
+                // Bullet Content
+                pptxSlide.addText(bullet, {
+                  x: 1.5,
+                  y: yPos - 0.05,
+                  w: 7.8,
+                  h: 0.45,
+                  valign: "middle",
+                  fontSize: 14,
+                  color: textColor,
+                  fontFace: "Arial"
+                });
+              }
+            });
+          }
+        }
+        else if (slide.layout === "split") {
+          pptxSlide.addText(slide.title, {
+            x: 1.0,
+            y: 0.8,
+            w: 8.3,
+            h: 0.8,
+            fontSize: 24,
+            bold: true,
+            color: titleColor,
+            fontFace: "Arial"
+          });
 
-  </div>
+          const leftContent = slide.splitText?.left || "Strategic Outlook details";
+          const rightContent = slide.splitText?.right || "Implementation details";
 
-  <p class="text-slate-500 text-[10px] uppercase tracking-wider mt-6 font-mono text-center">Interactive PPT output exported from ${companyName} Content Workspace &bull; Use Arrow keys</p>
+          // Left Box
+          pptxSlide.addShape(pptx.ShapeType.rect, {
+            x: 1.0,
+            y: 1.8,
+            w: 4.0,
+            h: 3.5,
+            fill: { color: cardBgColor },
+            line: { color: "CBD5E1", width: 1 }
+          });
+          pptxSlide.addText("STRATEGIC OUTLOOK", {
+            x: 1.2,
+            y: 2.0,
+            w: 3.6,
+            h: 0.4,
+            fontSize: 11,
+            bold: true,
+            color: "0284C7"
+          });
+          pptxSlide.addText(leftContent, {
+            x: 1.2,
+            y: 2.5,
+            w: 3.6,
+            h: 2.6,
+            fontSize: 12,
+            color: textColor,
+            fontFace: "Arial"
+          });
 
-</body>
-</html>`;
+          // Right Box
+          pptxSlide.addShape(pptx.ShapeType.rect, {
+            x: 5.3,
+            y: 1.8,
+            w: 4.0,
+            h: 3.5,
+            fill: { color: cardBgColor },
+            line: { color: "CBD5E1", width: 1 }
+          });
+          pptxSlide.addText("IMPLEMENTATION FOCUS", {
+            x: 5.5,
+            y: 2.0,
+            w: 3.6,
+            h: 0.4,
+            fontSize: 11,
+            bold: true,
+            color: "059669"
+          });
+          pptxSlide.addText(rightContent, {
+            x: 5.5,
+            y: 2.5,
+            w: 3.6,
+            h: 2.6,
+            fontSize: 12,
+            color: textColor,
+            fontFace: "Arial"
+          });
+        }
+        else if (slide.layout === "stats") {
+          pptxSlide.addText(slide.title, {
+            x: 1.0,
+            y: 0.8,
+            w: 8.3,
+            h: 0.8,
+            fontSize: 24,
+            bold: true,
+            color: titleColor,
+            align: "center",
+            fontFace: "Arial"
+          });
+
+          if (slide.stats && slide.stats.length > 0) {
+            const count = Math.min(slide.stats.length, 3);
+            const cardWidth = 2.5;
+            const gap = 0.4;
+            const totalWidth = (count * cardWidth) + ((count - 1) * gap);
+            const startX = 5.15 - (totalWidth / 2);
+
+            slide.stats.slice(0, 3).forEach((st, sIdx) => {
+              const xPos = startX + (sIdx * (cardWidth + gap));
+              
+              pptxSlide.addShape(pptx.ShapeType.rect, {
+                x: xPos,
+                y: 2.0,
+                w: cardWidth,
+                h: 2.4,
+                fill: { color: cardBgColor },
+                line: { color: subtitleColor, width: 1 }
+              });
+
+              pptxSlide.addText(st.value, {
+                x: xPos + 0.1,
+                y: 2.2,
+                w: cardWidth - 0.2,
+                h: 0.8,
+                align: "center",
+                valign: "middle",
+                fontSize: 28,
+                bold: true,
+                color: "0284C7"
+              });
+
+              pptxSlide.addText(st.label.toUpperCase(), {
+                x: xPos + 0.1,
+                y: 3.1,
+                w: cardWidth - 0.2,
+                h: 1.0,
+                align: "center",
+                fontSize: 10,
+                bold: true,
+                color: textColor,
+                fontFace: "Arial"
+              });
+            });
+          }
+
+          if (slide.subtitle) {
+            pptxSlide.addText(slide.subtitle, {
+              x: 1.0,
+              y: 4.8,
+              w: 8.3,
+              h: 0.4,
+              align: "center",
+              fontSize: 12,
+              italic: true,
+              color: subtitleColor,
+              fontFace: "Arial"
+            });
+          }
+        }
+        else if (slide.layout === "quote") {
+          const textVal = slide.quote?.text || "Continuous innovation determines the flow.";
+          const authorVal = slide.quote?.author || "Enterprise Leader";
+
+          pptxSlide.addText("“", {
+            x: 1.0,
+            y: 1.5,
+            w: 1.0,
+            h: 0.8,
+            fontSize: 72,
+            bold: true,
+            color: "0284C7",
+            fontFace: "Arial"
+          });
+
+          pptxSlide.addText(textVal, {
+            x: 1.5,
+            y: 2.0,
+            w: 7.3,
+            h: 2.2,
+            fontSize: 20,
+            italic: true,
+            align: "center",
+            valign: "middle",
+            color: titleColor,
+            fontFace: "Arial"
+          });
+
+          pptxSlide.addText(`— ${authorVal}`, {
+            x: 1.0,
+            y: 4.4,
+            w: 8.3,
+            h: 0.4,
+            align: "center",
+            fontSize: 13,
+            bold: true,
+            color: subtitleColor,
+            fontFace: "Arial"
+          });
+        }
+      });
+
+      const cleanBaseName = filename.replace(/\.(html|css|json|txt|md|doc|pptx)$/i, "");
+      const pptxFilename = `${cleanBaseName}.pptx`;
+      pptx.writeFile({ fileName: pptxFilename })
+        .then(() => {
+          setAlertMessage({ type: "success", msg: `Successfully exported and downloaded professional presentation deck: ${pptxFilename}` });
+        })
+        .catch((err) => {
+          console.error("Failed to generate PPTX document:", err);
+          setAlertMessage({ type: "error", msg: "Failed pptx generation. Please check workspace content compatibility." });
+        });
+      return;
     }
-
-    const blob = new Blob([finalPayload], { type: blobType });
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-
-    setAlertMessage({ type: "success", msg: `Downloaded export file: ${filename}` });
   };
 
   // Match the search bar filter
@@ -1122,6 +1498,57 @@ export default function App() {
               </div>
             </div>
 
+            {/* Custom Gemini API Key Settings Block */}
+            <div className="border-t border-slate-100 dark:border-slate-800/80 pt-5 mt-4">
+              <p className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-[0.2em] px-1 font-mono mb-2">
+                Gemini API Settings
+              </p>
+              <div className="bg-slate-50/55 dark:bg-slate-950/40 border border-slate-100 dark:border-slate-800 p-3 rounded space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="text-[9px] uppercase tracking-wider font-semibold text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                    <Key className="w-3 h-3 text-indigo-500" />
+                    Custom API Key
+                  </label>
+                  {userGeminiKey && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUserGeminiKey("");
+                        try {
+                          localStorage.removeItem("workspace_user_gemini_key");
+                        } catch {}
+                        setAlertMessage({ type: "info", msg: "Custom API key removed. Workspace default active." });
+                      }}
+                      className="text-[9px] text-rose-500 hover:text-rose-600 font-extrabold tracking-wider uppercase cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  value={userGeminiKey}
+                  onChange={(e) => {
+                    const keyVal = e.target.value.trim();
+                    setUserGeminiKey(keyVal);
+                    try {
+                      localStorage.setItem("workspace_user_gemini_key", keyVal);
+                    } catch {}
+                    if (keyVal) {
+                      setAlertMessage({ type: "success", msg: "Custom Gemini Key stored! Generation requests will use your key." });
+                    }
+                  }}
+                  className="w-full text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 focus:border-indigo-500 rounded px-2.5 py-1.5 focus:outline-none text-slate-800 dark:text-slate-100 font-mono"
+                  placeholder="Paste custom GEMINI_API_KEY..."
+                />
+                <p className="text-[9px] text-slate-400 dark:text-slate-500 leading-normal">
+                  {userGeminiKey 
+                    ? "🚀 Active: Generation queries will proxy securely using your personal API key and quota limits." 
+                    : "💡 Optional: Leave empty to use workspace's built-in key. Enter your own key to bypass rate limits."}
+                </p>
+              </div>
+            </div>
+
           </div>
 
         </aside>
@@ -1192,8 +1619,8 @@ export default function App() {
             {/* Toggle controls for Preview viewport vs Code check */}
             <div className="flex items-center gap-3">
               
-              {/* HTML View modes togglers */}
-              {(selectedType === "html-template" || selectedType === "website") && generatedContent && (
+              {/* View/Edit Mode Toggler */}
+              {generatedContent && (
                 <div className="flex items-center bg-slate-100 dark:bg-slate-950 p-0.5 rounded-sm border border-slate-200 dark:border-slate-800 text-xs">
                   <button
                     onClick={() => setCanvasView("preview")}
@@ -1207,7 +1634,7 @@ export default function App() {
                     className={`flex items-center gap-1.5 px-3 py-1.5 rounded-sm font-bold transition cursor-pointer ${canvasView === "code" ? "bg-white dark:bg-slate-800 text-slate-800 dark:text-white border border-slate-250 dark:border-slate-700 shadow-sm font-extrabold" : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 font-medium"}`}
                   >
                     <Code2 className="w-3.5 h-3.5" />
-                    <span>RAW SOURCE CODE</span>
+                    <span>RAW CODE & EDITOR</span>
                   </button>
                 </div>
               )}
@@ -1237,7 +1664,7 @@ export default function App() {
                 <div className="flex items-center gap-2 border-l border-slate-200 dark:border-slate-800 pl-3">
                   <button
                     onClick={handleCopyToClipboard}
-                    className="px-4 py-2 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold uppercase tracking-wider flex items-center gap-2 hover:bg-slate-50 dark:hover:bg-slate-755 text-slate-700 dark:text-slate-300 transition shadow-sm rounded-none cursor-pointer"
+                    className="height-[34px] px-3.5 py-1.5 bg-white dark:bg-slate-800 border border-slate-250 dark:border-slate-700 hover:border-slate-350 dark:hover:border-slate-600 text-slate-700 dark:text-slate-200 text-xs font-bold uppercase tracking-wider flex items-center gap-2 hover:bg-slate-50 dark:hover:bg-slate-750 transition-all duration-200 shadow-sm rounded-md cursor-pointer"
                     title="Copy response content to clipboard"
                   >
                     {isCopied ? (
@@ -1252,29 +1679,92 @@ export default function App() {
                       </>
                     )}
                   </button>
-                               {selectedType === "document" ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      onClick={() => handleDownloadFile("word")}
-                      className="px-4 py-2 bg-indigo-600 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-2 hover:bg-indigo-700 transition shadow-md rounded-none border border-indigo-700 cursor-pointer"
-                      title="Download Document as Microsoft Word compatible .doc"
-                    >
-                      <FileText className="w-3.5 h-3.5 text-indigo-200" />
-                      <span>DOWNLOAD WORD (.DOC)</span>
-                    </button>
-                    <button
-                      onClick={() => handleDownloadFile("notepad")}
-                      className="px-4 py-2 bg-emerald-600 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-2 hover:bg-emerald-700 transition shadow-md rounded-none border border-emerald-700 cursor-pointer"
-                      title="Download Document as Notepad compatible plain text .txt"
-                    >
-                      <Code2 className="w-3.5 h-3.5 text-emerald-200" />
-                      <span>DOWNLOAD NOTEPAD (.TXT)</span>
-                    </button>
-                  </div>
-                ) : (
+                  {selectedType === "document" ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        onClick={() => handleDownloadFile("word")}
+                        className="height-[34px] px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 transition-all duration-200 shadow-md hover:shadow-lg rounded-md border border-indigo-700 dark:border-indigo-400/30 cursor-pointer"
+                        title="Download Document as Microsoft Word compatible .doc"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-indigo-100" />
+                        <span>DOWNLOAD WORD (.DOC)</span>
+                      </button>
+                      <button
+                        onClick={() => handleDownloadFile("notepad")}
+                        className="height-[34px] px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-600 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 transition-all duration-200 shadow-md hover:shadow-lg rounded-md border border-emerald-700 dark:border-emerald-400/30 cursor-pointer"
+                        title="Download Document as Notepad compatible plain text .txt"
+                      >
+                        <Code2 className="w-3.5 h-3.5 text-emerald-100" />
+                        <span>DOWNLOAD NOTEPAD (.TXT)</span>
+                      </button>
+                      <button
+                        onClick={() => handleOpenInGmail()}
+                        className="height-[34px] px-3.5 py-1.5 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-300 text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 hover:bg-rose-100 dark:hover:bg-rose-900/40 transition-all duration-200 shadow-sm rounded-md cursor-pointer"
+                        title="Launch Gmail Compose in a new tab & copy document text to clipboard"
+                      >
+                        <Mail className="w-3.5 h-3.5 text-rose-500 animate-pulse" />
+                        <span>GMAIL COMPOSE</span>
+                      </button>
+                    </div>
+                  ) : selectedType === "website" || selectedType === "html-template" ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {selectedType === "html-template" && (
+                        <button
+                          onClick={() => handleOpenInGmail()}
+                          className="height-[34px] px-3.5 py-1.5 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-300 text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 hover:bg-rose-100 dark:hover:bg-rose-900/40 transition-all duration-200 shadow-sm rounded-md cursor-pointer"
+                          title="Launch Gmail Compose in a new tab & copy responsive HTML template with rich layout to clipboard"
+                        >
+                          <Mail className="w-3.5 h-3.5 text-rose-500 animate-pulse" />
+                          <span>GMAIL COMPOSE</span>
+                        </button>
+                      )}
+                      <button
+                        onClick={() => {
+                          try {
+                            const w = window.open();
+                            if (w) {
+                              w.document.open();
+                              w.document.write(generatedContent);
+                              w.document.close();
+                              setAlertMessage({ type: "success", msg: "Webpage opened in a new tab!" });
+                            } else {
+                              setAlertMessage({ type: "error", msg: "Failed to open tab, please check popup blocker." });
+                            }
+                          } catch (err) {
+                            setAlertMessage({ type: "error", msg: "Unable to open new tab due to sandboxed frame rules." });
+                          }
+                        }}
+                        className="height-[34px] px-3.5 py-1.5 bg-sky-50 dark:bg-sky-950/45 border border-sky-200 dark:border-sky-900/60 text-sky-700 dark:text-sky-300 text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 hover:bg-sky-100 dark:hover:bg-sky-900/40 transition-all duration-200 shadow-sm rounded-md cursor-pointer"
+                        title="Open webpage in a new tab"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 text-sky-500" />
+                        <span>OPEN IN NEW TAB</span>
+                      </button>
+                      <button
+                        onClick={() => {
+                          handleDownloadFile();
+                          try {
+                            const w = window.open();
+                            if (w) {
+                              w.document.open();
+                              w.document.write(generatedContent);
+                              w.document.close();
+                            }
+                          } catch (err) {
+                            console.warn("Popup blocked or sandbox limit reached when opening on download action", err);
+                          }
+                        }}
+                        className="height-[34px] px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 transition-all duration-200 shadow-md hover:shadow-lg rounded-md border border-indigo-700 dark:border-indigo-400/30 cursor-pointer"
+                        title="Download generated asset file (.html) and open in a new tab"
+                      >
+                        <Download className="w-3.5 h-3.5 text-indigo-100" />
+                        <span>DOWNLOAD ASSET</span>
+                      </button>
+                    </div>
+                  ) : (
                     <button
                       onClick={() => handleDownloadFile()}
-                      className="px-4 py-2 bg-indigo-600 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-2 hover:bg-indigo-700 transition shadow-md rounded-none border border-indigo-700 cursor-pointer"
+                      className="height-[34px] px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 transition-all duration-200 shadow-md hover:shadow-lg rounded-md border border-indigo-700 dark:border-indigo-400/30 cursor-pointer"
                       title="Download generated asset file"
                     >
                       <Download className="w-3.5 h-3.5" />
@@ -1310,67 +1800,88 @@ export default function App() {
               
               /* RENDERING ACTIVE WORKSPACE CONTAINER */
               <div className="w-full h-full flex flex-col justify-stretch">
-                
-                {/* HTML Template and Website Design rendering in sandboxed browser viewport */}
-                {(selectedType === "html-template" || selectedType === "website") && (
-                  <div className="h-full flex-1 flex flex-col justify-center">
-                    {canvasView === "preview" ? (
-                      <div className="flex-1 flex justify-center items-center w-full min-h-[350px]">
-                        <div 
-                          className={`w-full h-full transition-all duration-300 flex items-center justify-center`}
-                        >
+                {canvasView === "preview" ? (
+                  <div className="w-full h-full flex flex-col justify-stretch flex-grow">
+                    {/* HTML Template and Website Design rendering in sandboxed browser viewport */}
+                    {(selectedType === "html-template" || selectedType === "website") && (
+                      <div className="h-full flex-1 flex flex-col justify-center">
+                        <div className="flex-1 flex justify-center items-center w-full min-h-[350px]">
                           <div 
-                            className={`h-full border-4 border-slate-205 dark:border-slate-800 outline outline-offset-4 outline-slate-200 dark:outline-slate-900 rounded-none overflow-hidden shadow-sm relative bg-white dark:bg-slate-900 transition-all duration-300 ${deviceViewport === "mobile" ? "max-w-[375px] max-h-[660px]" : "w-full"}`}
+                            className={`w-full h-full transition-all duration-300 flex items-center justify-center`}
                           >
-                            {/* Device Chrome mockup for Mobile */}
-                            {deviceViewport === "mobile" && (
-                              <div className="bg-slate-100 dark:bg-slate-800 py-2 px-4 text-center border-b border-slate-200 dark:border-slate-700 flex items-center justify-center gap-1.5 text-[9px] font-mono text-slate-500 dark:text-slate-400 uppercase tracking-wider font-bold">
-                                <span className="w-2 h-2 rounded-full bg-slate-300 dark:bg-slate-600"></span>
-                                <span>375px &bull; {companyName} Workspace Viewport</span>
-                              </div>
-                            )}
-                            <iframe
-                              srcDoc={generatedContent}
-                              title="Live Responsive Workspace Frame"
-                              className="w-full h-full border-0 bg-white"
-                              sandbox="allow-scripts allow-popups allow-forms"
-                            />
+                            <div 
+                              className={`h-full border-4 border-slate-205 dark:border-slate-800 outline outline-offset-4 outline-slate-200 dark:outline-slate-900 rounded-none overflow-hidden shadow-sm relative bg-white dark:bg-slate-900 transition-all duration-300 ${deviceViewport === "mobile" ? "max-w-[375px] max-h-[660px]" : "w-full"}`}
+                            >
+                              {/* Device Chrome mockup for Mobile */}
+                              {deviceViewport === "mobile" && (
+                                <div className="bg-slate-100 dark:bg-slate-800 py-2 px-4 text-center border-b border-slate-200 dark:border-slate-700 flex items-center justify-center gap-1.5 text-[9px] font-mono text-slate-500 dark:text-slate-400 uppercase tracking-wider font-bold">
+                                  <span className="w-2 h-2 rounded-full bg-slate-300 dark:bg-slate-600"></span>
+                                  <span>375px &bull; {companyName} Workspace Viewport</span>
+                                </div>
+                              )}
+                              <iframe
+                                srcDoc={generatedContent}
+                                title="Live Responsive Workspace Frame"
+                                className="w-full h-full border-0 bg-white"
+                                sandbox="allow-scripts allow-popups allow-forms"
+                              />
+                            </div>
                           </div>
                         </div>
                       </div>
-                    ) : (
-                      /* Plain code highlight inspection editor */
-                      <div className="flex-1 my-2 bg-slate-50 dark:bg-slate-900 rounded-none border-2 border-slate-200 dark:border-slate-800 p-4 overflow-hidden shadow-inner flex flex-col">
-                        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2.5 mb-3">
-                          <span className="text-xs text-slate-500 dark:text-slate-400 font-mono uppercase tracking-widest font-bold flex items-center gap-1.5">
-                            <span className="w-2.5 h-2.5 rounded bg-indigo-600 animate-pulse"></span>
-                            Generated Self-Contained Source Code Raw Standard 1.0 (CSS injected)
-                          </span>
-                        </div>
-                        <textarea
-                          readOnly
-                          value={generatedContent}
-                          className="flex-1 bg-transparent border-0 focus:ring-0 p-1 text-[11px] text-slate-700 dark:text-slate-300 font-mono resize-none focus:outline-none leading-relaxed overflow-y-auto"
-                        />
+                    )}
+
+                    {/* Slides deck Renderer */}
+                    {selectedType === "slide" && (
+                      <div className="h-full flex-1">
+                        <SlidesPreview content={generatedContent} />
+                      </div>
+                    )}
+
+                    {/* Markdown document text preview */}
+                    {selectedType === "document" && (
+                      <div className="h-full flex-1 max-w-4xl w-full mx-auto bg-white dark:bg-slate-900 p-6 md:p-10 rounded-none border-4 border-slate-200 dark:border-slate-800 overflow-y-auto shadow-sm outline outline-offset-4 outline-slate-200 dark:outline-slate-850">
+                        <MarkdownPreview content={generatedContent} />
                       </div>
                     )}
                   </div>
-                )}
-
-                {/* Slides deck Renderer */}
-                {selectedType === "slide" && (
-                  <div className="h-full flex-1">
-                    <SlidesPreview content={generatedContent} />
+                ) : (
+                  /* Live editable text/code editor workspace */
+                  <div className="flex-1 w-full my-2 bg-white dark:bg-slate-900 rounded-none border-2 border-slate-200 dark:border-slate-800 p-4 overflow-hidden shadow-inner flex flex-col bg-slate-50 dark:bg-slate-900">
+                    <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2.5 mb-3">
+                      <span className="text-xs text-slate-500 dark:text-slate-400 font-mono uppercase tracking-widest font-bold flex items-center gap-1.5">
+                        <span className="w-2.5 h-2.5 rounded bg-amber-500 animate-pulse"></span>
+                        {selectedType === "document" 
+                           ? "Edit Document Markdown Source (Plain Text)" 
+                           : selectedType === "slide" 
+                             ? "Edit Presentation Slide Model (JSON Spec)" 
+                             : "Edit Live Webpage Content Source (HTML / Tailwind CSS)"}
+                      </span>
+                      <span className="text-[10px] text-slate-450 dark:text-slate-500 font-mono italic">
+                        Updates real-time in Preview Mode and auto-saves to your project workspace history.
+                      </span>
+                    </div>
+                    <textarea
+                      value={generatedContent}
+                      onChange={(e) => {
+                        const newContent = e.target.value;
+                        setGeneratedContent(newContent);
+                        if (currentProjectId) {
+                          const updated = projects.map(p => {
+                            if (p.id === currentProjectId) {
+                              return { ...p, content: newContent };
+                            }
+                            return p;
+                          });
+                          setProjects(updated);
+                          localStorage.setItem("workspace_projects_db", JSON.stringify(updated));
+                        }
+                      }}
+                      className="flex-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 rounded font-mono text-xs text-slate-800 dark:text-slate-200 resize-none focus:outline-none focus:ring-1 focus:ring-indigo-500 leading-relaxed overflow-y-auto"
+                      placeholder="Customize your generated content spec directly here..."
+                    />
                   </div>
                 )}
-
-                {/* Markdown document text preview */}
-                {selectedType === "document" && (
-                  <div className="h-full flex-1 max-w-4xl w-full mx-auto bg-white dark:bg-slate-900 p-6 md:p-10 rounded-none border-4 border-slate-200 dark:border-slate-800 overflow-y-auto shadow-sm outline outline-offset-4 outline-slate-200 dark:outline-slate-850">
-                    <MarkdownPreview content={generatedContent} />
-                  </div>
-                )}
-
               </div>
             ) : (
               /* Core Starting Screen state when no content has generated */
@@ -1433,7 +1944,7 @@ export default function App() {
           {/* 4. NATURAL LANGUAGE PROMPT INPUT AREA (BOTTOM BLOCK) */}
           <footer id="prompt-dock-bar" className="shrink-0 p-5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex flex-col gap-4 shadow-md z-10 transition-colors duration-200">
             
-            <form onSubmit={handleGenerate} className="flex flex-col gap-3">
+            <form onSubmit={(e) => handleGenerate(e, !!generatedContent)} className="flex flex-col gap-3">
               
               {/* Vibe selection & fast prompt suggestions */}
               <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 dark:bg-slate-950 p-3 rounded-none border border-slate-200 dark:border-slate-800 transition-colors duration-200">
@@ -1497,6 +2008,34 @@ export default function App() {
                   </div>
                 )}
 
+                {/* Automatic open in Gmail toggle for Email templates */}
+                {selectedType === "html-template" && (
+                  <div className="flex items-center gap-2 px-3 py-1 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm shrink-0 rounded-md">
+                    <span className="text-[10px] font-mono font-extrabold text-slate-500 dark:text-slate-400 uppercase tracking-widest flex items-center gap-1.5">
+                      <Mail className="w-3.5 h-3.5 text-rose-500 animate-pulse" />
+                      AUTO GMAIL COMPOSE:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !autoGoToGmail;
+                        setAutoGoToGmail(next);
+                        try {
+                          localStorage.setItem("workspace_auto_gmail", next ? "true" : "false");
+                        } catch (e) {}
+                      }}
+                      className={`px-2.5 py-1 rounded text-[10px] font-bold font-mono transition uppercase cursor-pointer ${
+                        autoGoToGmail 
+                          ? "bg-rose-600 text-white font-extrabold shadow-sm hover:bg-rose-700"
+                          : "bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-600 dark:text-slate-350"
+                      }`}
+                      title="Toggle auto-opening Gmail Compose in a new tab immediately when emails finish generating"
+                    >
+                      {autoGoToGmail ? "🚀 ON" : "❌ OFF"}
+                    </button>
+                  </div>
+                )}
+
               </div>
 
               {/* Huge command prompt text input box */}
@@ -1537,23 +2076,66 @@ export default function App() {
                     </button>
                   )}
 
-                  <button
-                    type="submit"
-                    disabled={isGenerating || !prompt.trim()}
-                    className={`flex items-center gap-2 px-5 py-3 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold uppercase tracking-wider rounded-none transition shadow-sm border border-indigo-700 cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed`}
-                  >
-                    {isGenerating ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>GENERATING...</span>
-                      </>
-                    ) : (
-                      <>
-                        <span>FORGE MODEL</span>
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </>
-                    )}
-                  </button>
+                  {generatedContent ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={(e) => handleGenerate(e, true)}
+                        disabled={isGenerating || !prompt.trim()}
+                        className={`flex items-center gap-2 px-4 py-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold uppercase tracking-wider rounded-none transition shadow-sm border border-emerald-700 cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed`}
+                        title="Modify and update the active webpage draft using this prompt"
+                      >
+                        {isGenerating ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>UPDATING ACTIVE...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="w-3.5 h-3.5 text-emerald-250 animate-pulse" />
+                            <span>UPDATE ACTIVE PAGE</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => handleGenerate(e, false)}
+                        disabled={isGenerating || !prompt.trim()}
+                        className={`flex items-center gap-2 px-4 py-3 bg-slate-700 hover:bg-slate-800 text-white text-xs font-bold uppercase tracking-wider rounded-none transition shadow-sm border border-slate-800 cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed`}
+                        title="Discard draft and generate a brand-new page from scratch"
+                      >
+                        {isGenerating ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>FORGING...</span>
+                          </>
+                        ) : (
+                          <>
+                            <span>CREATE NEW</span>
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={isGenerating || !prompt.trim()}
+                      className={`flex items-center gap-2 px-5 py-3 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold uppercase tracking-wider rounded-none transition shadow-sm border border-indigo-700 cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed`}
+                    >
+                      {isGenerating ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>FORGING...</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>FORGE MODEL</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </>
+                      )}
+                    </button>
+                  )}
                 </div>
 
               </div>
